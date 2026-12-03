@@ -1,0 +1,295 @@
+
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Creator PV Studio</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  font-family: sans-serif;
+  background: #f5f4fa;
+  color: #292638;
+  margin: 0;
+  padding: 20px;
+}
+main {
+  max-width: 700px;
+  margin: auto;
+}
+h1 { font-size: 25px; }
+.version { color: #777; font-size: 13px; }
+.panel {
+  background: white;
+  padding: 16px;
+  border-radius: 16px;
+  margin: 16px 0;
+}
+canvas {
+  width: 100%;
+  height: auto;
+  background: #151a28;
+  border-radius: 10px;
+}
+label {
+  display: block;
+  font-weight: bold;
+  margin: 16px 0 6px;
+}
+input, select, button {
+  width: 100%;
+  padding: 12px;
+  font-size: 16px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+}
+button {
+  background: #7563c5;
+  color: white;
+  border: none;
+  font-weight: bold;
+  margin-top: 12px;
+}
+button:disabled { opacity: .5; }
+progress { width: 100%; margin-top: 15px; }
+a { color: #6552b5; }
+</style>
+</head>
+<body>
+<main>
+<h1>Creator PV Studio</h1>
+<p class="version">Ver.0.01 — 技術検証版</p>
+<p>あなたの作品を、映像に。</p>
+
+<div class="panel">
+<canvas id="canvas" width="1280" height="720"></canvas>
+</div>
+
+<div class="panel">
+<label>背景画像</label>
+<input type="file" id="image" accept="image/*">
+
+<label>音声ファイル</label>
+<input type="file" id="audio" accept="audio/*">
+
+<label>タイトル</label>
+<input id="title" value="あなたの物語">
+
+<label>動画の長さ（秒）</label>
+<input type="number" id="duration" min="1" max="180" value="10">
+
+<label>画面比率</label>
+<select id="ratio">
+<option value="16:9">横長 16:9</option>
+<option value="1:1">正方形 1:1</option>
+<option value="9:16">縦長 9:16</option>
+</select>
+
+<button id="start">動画を作成する</button>
+<progress id="progress" max="100" value="0"></progress>
+<p id="status">準備完了</p>
+<a id="download" hidden>動画を保存する</a>
+</div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+let image = null;
+let outputURL = null;
+let busy = false;
+
+function draw() {
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = "#151a28";
+  ctx.fillRect(0, 0, w, h);
+
+  if (image) {
+    const scale = Math.max(
+      w / image.width,
+      h / image.height
+    );
+    const iw = image.width * scale;
+    const ih = image.height * scale;
+    ctx.drawImage(
+      image, (w-iw)/2, (h-ih)/2, iw, ih
+    );
+  }
+
+  ctx.fillStyle = "rgba(0,0,0,0.25)";
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "white";
+  ctx.font = `bold ${Math.round(Math.min(w,h)*0.065)}px sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "black";
+  ctx.shadowBlur = 8;
+  ctx.fillText($("title").value, w/2, h/2, w*0.9);
+  ctx.shadowBlur = 0;
+}
+
+$("image").onchange = () => {
+  const file = $("image").files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    image = img;
+    draw();
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    $("status").textContent = "画像を読み込めませんでした";
+  };
+  img.src = url;
+};
+
+$("title").oninput = draw;
+
+$("ratio").onchange = () => {
+  const sizes = {
+    "16:9": [1280,720],
+    "1:1": [720,720],
+    "9:16": [720,1280]
+  };
+  [canvas.width,canvas.height] = sizes[$("ratio").value];
+  draw();
+};
+
+$("start").onclick = async () => {
+  if (busy) return;
+
+  const seconds = Number($("duration").value);
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 180) {
+    alert("1〜180秒の範囲で入力してください");
+    return;
+  }
+
+  busy = true;
+  const fields = document.querySelectorAll("input,select,button");
+  fields.forEach(el => el.disabled = true);
+  $("download").hidden = true;
+  $("progress").value = 0;
+  $("status").textContent = "準備中…";
+
+  let audioCtx, stream, source, recorder;
+  let timer, animation, stopTimer;
+
+  try {
+    if (!canvas.captureStream || !window.MediaRecorder) {
+      throw new Error("このブラウザは動画生成に対応していません");
+    }
+
+    stream = canvas.captureStream(30);
+
+    const file = $("audio").files[0];
+    if (file) {
+      audioCtx = new AudioContext();
+      await audioCtx.resume();
+      const buffer = await audioCtx.decodeAudioData(
+        await file.arrayBuffer()
+      );
+      const destination = audioCtx.createMediaStreamDestination();
+      source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(destination);
+      destination.stream.getAudioTracks().forEach(
+        track => stream.addTrack(track)
+      );
+    }
+
+    const formats = [
+      "video/mp4",
+      "video/webm;codecs=vp8,opus",
+      "video/webm"
+    ];
+
+    const mime = formats.find(
+      type => MediaRecorder.isTypeSupported(type)
+    );
+
+    if (!mime) {
+      throw new Error("対応する動画形式がありません");
+    }
+
+    recorder = new MediaRecorder(stream, {
+      mimeType: mime,
+      videoBitsPerSecond: 4000000
+    });
+
+    const chunks = [];
+
+    const result = new Promise((resolve,reject) => {
+      recorder.ondataavailable = event => {
+        if (event.data.size) chunks.push(event.data);
+      };
+      recorder.onerror = () => reject(
+        new Error("動画の記録に失敗しました")
+      );
+      recorder.onstop = () => resolve(
+        new Blob(chunks, {type: recorder.mimeType || mime})
+      );
+    });
+
+    draw();
+    recorder.start(1000);
+    if (source) source.start();
+
+    const started = performance.now();
+
+    function render() {
+      draw();
+      animation = requestAnimationFrame(render);
+    }
+    render();
+
+    timer = setInterval(() => {
+      const elapsed = (performance.now()-started)/1000;
+      $("progress").value = Math.min(100,elapsed/seconds*100);
+      $("status").textContent =
+        `動画生成中… ${Math.min(seconds,Math.floor(elapsed))} / ${seconds}秒`;
+    }, 200);
+
+    stopTimer = setTimeout(() => {
+      if (recorder.state !== "inactive") recorder.stop();
+    }, seconds*1000);
+
+    const blob = await result;
+    if (!blob.size) throw new Error("動画データが空です");
+
+    if (outputURL) URL.revokeObjectURL(outputURL);
+    outputURL = URL.createObjectURL(blob);
+
+    const ext = blob.type.includes("mp4") ? "mp4" : "webm";
+    $("download").href = outputURL;
+    $("download").download = "creator-pv." + ext;
+    $("download").hidden = false;
+    $("progress").value = 100;
+    $("status").textContent =
+      `完成！ ${ext.toUpperCase()} / ${(blob.size/1048576).toFixed(1)} MB`;
+
+  } catch (error) {
+    $("status").textContent = "エラー：" + error.message;
+  } finally {
+    clearInterval(timer);
+    clearTimeout(stopTimer);
+    cancelAnimationFrame(animation);
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    if (source) {
+      try { source.stop(); } catch(e) {}
+    }
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (audioCtx) audioCtx.close();
+    fields.forEach(el => el.disabled = false);
+    busy = false;
+  }
+};
+
+draw();
+</script>
+</body>
+</html>
